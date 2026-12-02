@@ -500,8 +500,26 @@ void PowHasher::update_from_payload(const std::unordered_map<std::string, std::s
     }
     if (payload.find("proof_version") != payload.end()) {
         try {
-            v4_mode_ = std::stoi(payload.at("proof_version")) >= pow_v4::V4_PROOF_VERSION;
+            const int pv = std::stoi(payload.at("proof_version"));
+            v4_mode_ = pv >= pow_v4::V4_PROOF_VERSION;
+            v5_mode_ = pv >= pow_v4::V5_PROOF_VERSION;
         } catch (const std::exception&) { /* leave unchanged */ }
+    }
+    // Proof v5: the prepared header nonce n (decimal uint32). Reset with every
+    // payload that names a proof version, so a v4 job never inherits a v5 n.
+    if (payload.find("proof_version") != payload.end()) {
+        header_nonce_set_ = false;
+        header_nonce_ = 0;
+    }
+    if (payload.find("header_nonce") != payload.end() && !payload.at("header_nonce").empty()) {
+        try {
+            size_t used = 0;
+            const unsigned long long n = std::stoull(payload.at("header_nonce"), &used, 10);
+            if (used == payload.at("header_nonce").size() && n <= 0xffffffffull) {
+                header_nonce_ = static_cast<uint32_t>(n);
+                header_nonce_set_ = true;
+            }
+        } catch (const std::exception&) { /* left unset: a v5 window then cannot start */ }
     }
     if (payload.find("target") != payload.end()) {
         std::string target_hex = payload.at("target");
@@ -735,9 +753,17 @@ ProofWriter::write_proof(
     // (wrong profile or wrong carrier) — fail loudly on the first proof
     // instead. Absent stamp (old proxy image / direct callers) skips the
     // check.
+    // Proof v5 (1.2.6b) is a PER-JOB version on top of this process's v4
+    // writer: a job stamped 5 emits version 5 with the v5 carrier; every
+    // other stamp must still agree with the process exactly.
+    int emitted_version = proof_version;
     {
         auto stamped_it = pow_params.find("proof_version");
         if (stamped_it != pow_params.end() &&
+            std::stoi(stamped_it->second) >= pow_v4::V5_PROOF_VERSION &&
+            proof_version >= pow_v4::V4_PROOF_VERSION) {
+            emitted_version = pow_v4::V5_PROOF_VERSION;
+        } else if (stamped_it != pow_params.end() &&
             std::stoi(stamped_it->second) != proof_version) {
             throw std::invalid_argument(
                 "POW_PROOF_VERSION disagreement: miner-api ingress stamped "
@@ -761,7 +787,7 @@ ProofWriter::write_proof(
     // regardless of POW_PROOF_VERSION -- accepted as Full_Green by the validator
     // then rejected by AcceptBlock (bad-proof-version-v3). Mirrors the Python
     // ProofProcessor path, which sets proof["version"] = uint32_t(proof_version_).
-    proof["version"]     = static_cast<uint32_t>(proof_version);
+    proof["version"]     = static_cast<uint32_t>(emitted_version);
     auto ts = std::to_string(
          std::chrono::system_clock::now().time_since_epoch().count()
     );
@@ -856,7 +882,9 @@ ProofWriter::write_proof(
             // v4 carries R under the v4 carrier (v4:1 + v3.stepbind:1 +
             // v3.admission_nonce); v3 carries the raw appended nonce.
             proof["model_config_diff"] =
-                proof_version >= pow_v4::V4_PROOF_VERSION
+                emitted_version >= pow_v4::V5_PROOF_VERSION
+                    ? pow_v4::merge_extra_flags_v5(existing, nonce_it->second)
+                : proof_version >= pow_v4::V4_PROOF_VERSION
                     ? pow_v4::merge_extra_flags_v4(existing, nonce_it->second)
                     : pow_v3::merge_extra_flags_v3(existing, nonce_it->second);
         }
@@ -943,7 +971,7 @@ ProofWriter::write_proof(
     proof::ProofBuilder pb(builder);
     // Wire version from the writer's proof_version member (TIP-0003
     // §3: version=3 turns on the v3 carrier rules) — never hardcoded.
-    pb.add_version(static_cast<uint32_t>(proof_version));
+    pb.add_version(static_cast<uint32_t>(emitted_version));
     pb.add_tick(std::stoll(std::any_cast<std::string>(proof.at("tick"))));
     pb.add_timestamp(std::stoll(std::any_cast<std::string>(proof.at("timestamp"))));
     pb.add_is_solution(is_solution);
@@ -971,12 +999,24 @@ ProofWriter::write_proof(
     pb.add_logsumexp_stats(lse_vec);
     auto proof_off = pb.Finish();
 
-    // --- extract the real nonce from the digest (little-endian) ---
+    // --- the header nonce (little-endian) ---
+    // v2..v4: derived from the digest, LE32(D[0:4]). Proof v5: LE32(R[0:4]) of
+    // the admission nonce (the job's prepared n; bcore: bad-proof-nonce-binding
+    // otherwise).
     uint32_t nonce =  
         static_cast<uint32_t>(digest[0])        |
         (static_cast<uint32_t>(digest[1]) << 8)  |
         (static_cast<uint32_t>(digest[2]) << 16) |
         (static_cast<uint32_t>(digest[3]) << 24);
+    if (emitted_version >= pow_v4::V5_PROOF_VERSION) {
+        auto nonce_it = pow_params.find("admission_nonce");
+        if (nonce_it == pow_params.end() || nonce_it->second.size() != 64) {
+            throw std::invalid_argument("v5 proof requires the admission nonce R");
+        }
+        const auto r = hex_to_bytes(nonce_it->second);
+        nonce = static_cast<uint32_t>(r[0]) | (static_cast<uint32_t>(r[1]) << 8) |
+                (static_cast<uint32_t>(r[2]) << 16) | (static_cast<uint32_t>(r[3]) << 24);
+    }
 
     // --- Build the outer MiningResponse ---
     auto pow_blob_hash_vec = builder.CreateVector(digest);
@@ -1333,6 +1373,20 @@ bool PowHasher::compute_v4_window_root(const std::vector<int64_t>& context,
     }
     const std::string& mid = model_identifier.empty() ? std::string("unknown")
                                                        : model_identifier;
+    if (v5_mode_) {
+        // Proof v5 nonce binding: header.nNonce == LE32(R[0:4]). R[0:4] is the
+        // job's prepared header nonce, R[4:32] stays random. No random R[0:4]
+        // fallback: without a solved n the window cannot become a block.
+        if (!header_nonce_set_) return false;
+        r[0] = static_cast<uint8_t>(header_nonce_ & 0xffu);
+        r[1] = static_cast<uint8_t>((header_nonce_ >> 8) & 0xffu);
+        r[2] = static_cast<uint8_t>((header_nonce_ >> 16) & 0xffu);
+        r[3] = static_cast<uint8_t>((header_nonce_ >> 24) & 0xffu);
+        pow_v4::V4Root root5 = pow_v4::derive_v5_root(msg_w0, commitment, mid, r);
+        out_e4 = root5.E4;   // E5
+        out_r = r;
+        return true;
+    }
     pow_v4::V4Root root = pow_v4::derive_v4_root(msg_w0, commitment, mid, r);
     out_e4 = root.E4;
     out_r = r;
@@ -1362,54 +1416,41 @@ std::vector<uint8_t> PowHasher::step_digest_for(const std::vector<int64_t>& cont
     return sha256_single(msg);
 }
 
-// Update check_solution method:
-std::vector<bool> PowHasher::check_solution(const std::vector<std::vector<uint8_t>>& digests) {
-    std::vector<bool> results;
-
+// The work value of each digest. v2..v4: the canonical chain header hash
+// SHA256d(header_prefix || D[0:4]). Proof v5 (contract work_contract.v5_body):
+// the full digest D ITSELF, read LE256 like every digest (the short hash is not
+// a v5 predicate anywhere). Shared by the block and the share check.
+std::vector<std::vector<uint8_t>> PowHasher::work_hashes_(
+    const std::vector<std::vector<uint8_t>>& digests) const {
+    std::vector<std::vector<uint8_t>> out;
+    out.reserve(digests.size());
     for (const auto& digest : digests) {
-        // Extract nonce (first 4 bytes)
-        std::vector<uint8_t> nonce(digest.begin(), digest.begin() + 4);
-
-        // Build complete 80-byte header
+        if (v5_mode_) {
+            out.push_back(digest.size() == 32 ? digest : std::vector<uint8_t>(32, 0xff));
+            continue;
+        }
+        if (digest.size() < 4) { out.emplace_back(32, 0xff); continue; }
         std::vector<uint8_t> header;
         header.insert(header.end(), header_prefix.begin(), header_prefix.end());
-        header.insert(header.end(), nonce.begin(), nonce.end());
-
-        // First SHA-256
-        auto hash1 = sha256_single(header);
-
-        // Second SHA-256
-        auto hash2 = sha256_single(hash1);
-
-        // Check against target
-        auto check_results = check_hash_against_target({hash2}, target);
-        results.push_back(check_results[0]);
+        header.insert(header.end(), digest.begin(), digest.begin() + 4);
+        out.push_back(sha256_single(sha256_single(header)));
     }
+    return out;
+}
 
-    return results;
+std::vector<bool> PowHasher::check_solution(const std::vector<std::vector<uint8_t>>& digests) {
+    return check_hash_against_target(work_hashes_(digests), target);
 }
 
 // Slice 11.4 — share-target companion to check_solution. Identical
-// canonical hash computation, gated on the easier share_target.
+// work-value computation, gated on the easier share_target.
 // Returns all-false when share_target is empty (rollout-safe: no
 // caller sees spurious shares before the broker enables share-mode).
 std::vector<bool> PowHasher::check_share_solution(const std::vector<std::vector<uint8_t>>& digests) {
     if (share_target.empty()) {
         return std::vector<bool>(digests.size(), false);
     }
-    std::vector<bool> results;
-    results.reserve(digests.size());
-    for (const auto& digest : digests) {
-        std::vector<uint8_t> nonce(digest.begin(), digest.begin() + 4);
-        std::vector<uint8_t> header;
-        header.insert(header.end(), header_prefix.begin(), header_prefix.end());
-        header.insert(header.end(), nonce.begin(), nonce.end());
-        auto hash1 = sha256_single(header);
-        auto hash2 = sha256_single(hash1);
-        auto check_results = check_hash_against_target({hash2}, share_target);
-        results.push_back(check_results[0]);
-    }
-    return results;
+    return check_hash_against_target(work_hashes_(digests), share_target);
 }
 
 void PowSamplingCoordinator::ensure_capacity_(int n_vocab, int top_k) {
@@ -2084,12 +2125,23 @@ void PowSamplingCoordinator::check_solutions(const std::vector<int>& seq_ids) {
             continue;
         }
 
-        // Extract nonce and proceed with processing
+        // Extract nonce and proceed with processing. Proof v5: LE32(R[0:4]) of
+        // the window's recorded admission nonce (the job's prepared n).
         uint32_t nonce =
             static_cast<uint32_t>(digest[0])        |
             (static_cast<uint32_t>(digest[1]) << 8) |
             (static_cast<uint32_t>(digest[2]) << 16)|
             (static_cast<uint32_t>(digest[3]) << 24);
+        if (hasher->v5_mode()) {
+            if (!ring_buffers->v4_recorded_valid[row]) {
+                logger->log("proof v5: seq " + std::to_string(seq_id) +
+                            " has no recorded admission nonce; NOT submitted", "ERROR");
+                continue;
+            }
+            const auto& r = ring_buffers->v4_recorded_nonce[row];
+            nonce = static_cast<uint32_t>(r[0]) | (static_cast<uint32_t>(r[1]) << 8) |
+                    (static_cast<uint32_t>(r[2]) << 16) | (static_cast<uint32_t>(r[3]) << 24);
+        }
 
         auto seq_info = sequence_info_map.count(seq_id)
             ? sequence_info_map[seq_id]

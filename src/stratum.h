@@ -57,6 +57,11 @@ struct PoolJob {
     // (optionally) its tick. Empty ⇒ the miner proves locally, as before.
     std::string pool_vdf;
     uint64_t    pool_vdf_tick = 0;
+    // Field 12: the job's proof flags, as the node issued them with the work
+    // unit ({"v4":1} or {"v5":1,"ruleset":9}). 0 = the pool sent none; the
+    // miner then decides from the height (see proof_version_for_job).
+    int         proof_version = 0;
+    int         ruleset = 0;
     bool        clean = false;   // true ⇒ parent changed, abandon in-flight work
     bool        valid = false;
 };
@@ -89,6 +94,9 @@ public:
     // Queue a share. Non-blocking: the network thread owns the socket, so a
     // slow pool can never stall the mining loop. `tag` rides along and comes
     // back in on_submit_result (the miner uses it for the GPU index).
+    // Proof v5: ask the pool for a fresh work unit (a new header) when the
+    // current one has no valid header nonce. Fire-and-forget.
+    void request_job();
     void submit(const std::string& job_id, uint64_t nonce, const std::string& proof_b64,
                 const std::string& achieved_hex, uint64_t vdf_tick, int tag = 0);
 
@@ -124,6 +132,7 @@ private:
     uint64_t             next_id_ = 1;
     std::vector<std::string> outq_;           // lines waiting for the socket
     std::vector<std::pair<uint64_t,int>> pending_tags_;  // submit id -> tag
+    std::vector<uint64_t> job_request_ids_;              // mining.get_job ids (not share results)
     Stats                stats_;
 };
 

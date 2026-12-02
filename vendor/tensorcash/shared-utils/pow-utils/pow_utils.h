@@ -187,9 +187,25 @@ private:
     // (nonce=E4, mode=V4ConsensusSampler().mode_suffix()). Set from the
     // payload's proof_version in update_from_payload.
     bool v4_mode_ = false;
+    // Proof v5 (TensorCash 1.2.6b): set by a job whose proof_version is >= 5
+    // (v4_mode_ is then true as well: the step preimage, the Gumbel race and
+    // the credit rules are the v4 ones). It changes exactly three things:
+    //   * the window root uses the TC_V5_* tags (E5 instead of E4);
+    //   * R[0:4] is the job's prepared header nonce LE32(n) (header_nonce_),
+    //     solved for this exact H76 against the raw target before inference;
+    //   * the WORK value of a digest is the full digest D itself
+    //     (LE256(D) <= target) instead of SHA256d(H76 || D[0:4]).
+    bool v5_mode_ = false;
+    bool header_nonce_set_ = false;
+    uint32_t header_nonce_ = 0;
+    // The work value of each digest: SHA256d(header_prefix || D[0:4]) for v2..v4,
+    // D itself for v5. ONE place for the block and the share check.
+    std::vector<std::vector<uint8_t>> work_hashes_(
+        const std::vector<std::vector<uint8_t>>& digests) const;
 
 public:
     PowHasher();
+    bool v5_mode() const { return v5_mode_; }
     void update_from_payload(const std::unordered_map<std::string, std::string>& payload);
     // admission_nonces: optional per-entry 32-byte admission nonces (§7),
     // one pointer per context (nullptr = no nonce for that row). Empty

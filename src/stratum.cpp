@@ -1,4 +1,5 @@
 #include "stratum.h"
+#include <algorithm>
 
 
 #include <chrono>
@@ -157,6 +158,18 @@ void StratumClient::handshake() {
     }
 }
 
+void StratumClient::request_job() {
+    uint64_t id;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        id = next_id_++;
+        job_request_ids_.push_back(id);
+        if (job_request_ids_.size() > 64) job_request_ids_.erase(job_request_ids_.begin());
+    }
+    json m = {{"id", id}, {"method", "mining.get_job"}, {"params", json::array()}};
+    send_line(m.dump());
+}
+
 void StratumClient::submit(const std::string& job_id, uint64_t nonce, const std::string& proof_b64,
                            const std::string& achieved_hex, uint64_t vdf_tick, int tag) {
     uint64_t id;
@@ -222,6 +235,19 @@ void StratumClient::handle_line(const std::string& line) {
             }
             if (p.size() > 10 && p[10].is_number_unsigned())
                 j.pool_vdf_tick = p[10].get<uint64_t>();
+            // Field 12: proof flags of the work unit, {"v5":1,"ruleset":9} or
+            // {"v4":1}. "v5" wins when both are present (the node never sends
+            // both for one template; a pool might forward a superset).
+            if (p.size() > 11 && p[11].is_object()) {
+                const json& f = p[11];
+                auto flag = [&](const char* k) {
+                    return f.contains(k) && f[k].is_number_integer() && f[k].get<int64_t>() == 1;
+                };
+                if (flag("v5"))      j.proof_version = 5;
+                else if (flag("v4")) j.proof_version = 4;
+                if (f.contains("ruleset") && f["ruleset"].is_number_integer())
+                    j.ruleset = static_cast<int>(f["ruleset"].get<int64_t>());
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 j.share_target = share_target_;
@@ -281,6 +307,17 @@ void StratumClient::handle_line(const std::string& line) {
             cb_.on_log("authorized as " + user_);
         }
         return;
+    }
+
+    // mining.get_job reply: the new job itself arrives as a mining.notify.
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find(job_request_ids_.begin(), job_request_ids_.end(), id);
+        if (it != job_request_ids_.end()) {
+            job_request_ids_.erase(it);
+            if (has_err && cb_.on_log) cb_.on_log("pool refused mining.get_job (waiting for the next job)");
+            return;
+        }
     }
 
     // Share result

@@ -18,6 +18,7 @@
 #include "tuning.h"
 #include "model_profile.h"
 #include "precheck.h"
+#include "header_nonce.h"
 #include <algorithm>
 #include "../vendor/nlohmann/json.hpp"
 #include <random>
@@ -42,7 +43,7 @@ extern "C" bool pow_gpu_bind_device(int cuda_ordinal);
 
 namespace {
 
-const char* kVersion = "0.7.4";
+const char* kVersion = "0.7.5";
 
 #ifndef MEOW_PRECHECK_DEFAULT_MODE
 #define MEOW_PRECHECK_DEFAULT_MODE "on"
@@ -755,9 +756,11 @@ int main(int argc, char** argv) {
                                 timestamp_now().c_str(), C_C(), C_0(),
                                 (unsigned long long)(j.pool_vdf_tick ? j.pool_vdf_tick : 1000));
             }
-            std::printf("[%s] new job %s  height %llu  %s\n",
+            const int pv = meow::proof_version_for_job(j.proof_version, j.height);
+            std::printf("[%s] new job %s  height %llu  proof v%d%s  %s\n",
                         timestamp_now().c_str(), j.job_id.c_str(),
-                        (unsigned long long)j.height,
+                        (unsigned long long)j.height, pv,
+                        j.proof_version ? "" : " (by height)",
                         j.clean ? "(clean — parent changed)" : "(continue)");
             std::fflush(stdout);
             jobs++;
@@ -1085,6 +1088,9 @@ int main(int argc, char** argv) {
         std::mutex            canary_mx;
         std::string           canary_seed_hex;   // seed the counter belongs to
         static std::atomic<bool> canary_announced{false};
+        static std::atomic<bool> v5_announced{false};
+        static std::mutex nonce_req_mx;
+        static std::string nonce_req_job;   // last job we asked a replacement for
 
         // Dedicated submitter: base64/JSON-serializing ~120 KB proofs was
         // eating 0.7 s per window batch ON THE MINING THREAD. Shares are
@@ -1209,6 +1215,34 @@ int main(int argc, char** argv) {
                     p.pool_vdf         = j.pool_vdf;        // §19, empty = prove locally
                     p.pool_vdf_tick    = j.pool_vdf_tick;
                     p.self_vdf_tick    = o.vdf_tick;        // only used if pool_vdf is empty
+                    p.proof_version    = meow::proof_version_for_job(j.proof_version, j.height);
+                    if (p.proof_version == 5) {
+                        // Proof v5: solve the header nonce for this exact header
+                        // BEFORE any window (R[0:4] = LE32(n)). Shared across GPU
+                        // workers: one solve per job, the rest hit the cache.
+                        const auto hn = meow::solve_header_nonce(j.header_prefix, j.block_target);
+                        if (!hn.nonce) {
+                            // ~1 header in 3 has no valid n at all: ask the pool for a
+                            // fresh work unit (new header). Once per job, from one worker.
+                            {
+                                std::lock_guard<std::mutex> lk(nonce_req_mx);
+                                if (nonce_req_job != j.job_id) {
+                                    nonce_req_job = j.job_id;
+                                    client.request_job();
+                                    std::printf("[%s] job %s has no valid header nonce — requested new work\n",
+                                                timestamp_now().c_str(), j.job_id.c_str());
+                                }
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                            continue;
+                        }
+                        p.header_nonce = *hn.nonce;
+                        if (!hn.cached && !v5_announced.exchange(true))
+                            std::printf("[%s] %sproof v5 ACTIVE%s — header nonce solved on the %s in %.2f s "
+                                        "(%.0f MH/s); next solves are silent\n",
+                                        timestamp_now().c_str(), C_C(), C_0(), hn.gpu ? "GPU" : "CPU",
+                                        hn.seconds, hn.seconds > 0 ? hn.hashes / hn.seconds / 1e6 : 0.0);
+                    }
                     p.valid            = true;
                     std::string perr;
                     if (!pool.set_job(p, perr) || (poolB && !poolB->set_job(p, perr))) {

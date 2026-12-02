@@ -188,6 +188,8 @@ target_compile_definitions(meow_poi PUBLIC POW_V3_HAVE_ARGON2)
 # CPU code remains intact as the fallback for both safety and non-CUDA builds.
 target_sources(meow_poi PRIVATE ${CMAKE_SOURCE_DIR}/src/pow_gpu.cu)
 target_sources(meow_poi PRIVATE ${CMAKE_SOURCE_DIR}/src/pow_histogram.cu)
+# Proof v5 header-nonce scan (src/header_nonce.cpp calls it when defined).
+target_sources(meow_poi PRIVATE ${CMAKE_SOURCE_DIR}/src/header_nonce_gpu.cu)
 target_compile_definitions(meow_poi PUBLIC POW_GPU_SORT_ENABLED)
 set_source_files_properties(${CMAKE_SOURCE_DIR}/src/pow_gpu.cu PROPERTIES
   COMPILE_OPTIONS "--expt-relaxed-constexpr;-Xcompiler=$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2>")
@@ -338,15 +340,19 @@ add_executable(supr-meow-tsc
   src/canary.cpp
   src/tuning.cpp
   src/model_profile.cpp
+  src/header_nonce.cpp
 )
 target_include_directories(supr-meow-tsc PRIVATE
   ${MEOW_LLAMA_DIR}/include
   ${MEOW_LLAMA_DIR}/ggml/include
 )
 target_include_directories(supr-meow-tsc PRIVATE ${CMAKE_SOURCE_DIR}/vendor)
-target_link_libraries(supr-meow-tsc PRIVATE meow_poi meow_vdf llama ggml CUDA::cudart CUDA::nvml Threads::Threads)
+target_link_libraries(supr-meow-tsc PRIVATE meow_poi meow_vdf llama ggml CUDA::cudart CUDA::nvml Threads::Threads OpenSSL::Crypto)
 target_link_libraries(supr-meow-tsc PRIVATE meow_precheck)
 target_compile_definitions(supr-meow-tsc PRIVATE MEOW_PRECHECK_DEFAULT_MODE="${MEOW_PRECHECK_DEFAULT_MODE}")
+if(MEOW_CUDA)
+  target_compile_definitions(supr-meow-tsc PRIVATE MEOW_HEADER_NONCE_GPU)
+endif()
 
 # A miner is copied between rigs, so prefer a binary that does not chase host
 # libstdc++ versions. CUDA/NVML stay dynamic (they must match the driver).
@@ -374,6 +380,14 @@ if(MEOW_BUILD_TESTS)
   target_include_directories(meow-v4-root-test PRIVATE ${MEOW_POW_DIR} vendor/nlohmann ${ARGON2_INCLUDE_DIR})
   target_link_libraries(meow-v4-root-test PRIVATE ${ARGON2_LIBRARY} OpenSSL::Crypto)
   add_test(NAME v4-root-parity COMMAND meow-v4-root-test ${CMAKE_SOURCE_DIR}/tests/vectors/v4_vectors.json)
+  # Proof v5 (TensorCash 1.2.6b): A5/E5 roots, the header-hash comparison and
+  # the header-nonce solver against the upstream golden vectors.
+  add_executable(meow-v5-parity-test tests/v5_parity.cpp src/header_nonce.cpp
+    ${MEOW_POW_DIR}/meow_pow_v4.cpp ${MEOW_POW_DIR}/pow_v3.cpp ${MEOW_POW_DIR}/bcred_table_r1024.cpp)
+  target_compile_definitions(meow-v5-parity-test PRIVATE POW_V3_HAVE_ARGON2)
+  target_include_directories(meow-v5-parity-test PRIVATE ${MEOW_POW_DIR} src vendor/nlohmann ${ARGON2_INCLUDE_DIR})
+  target_link_libraries(meow-v5-parity-test PRIVATE ${ARGON2_LIBRARY} OpenSSL::Crypto Threads::Threads)
+  add_test(NAME v5-parity COMMAND meow-v5-parity-test ${CMAKE_SOURCE_DIR}/tests/vectors/v5_vectors.json)
   add_executable(meow-gumbel-test tests/gumbel_vectors_test.cpp ${MEOW_POW_DIR}/gumbel_sampler.cpp)
   set_source_files_properties(${MEOW_POW_DIR}/gumbel_sampler.cpp PROPERTIES
     COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>")

@@ -23,6 +23,7 @@
 #include <filesystem>
 
 #include "pow_utils.h"
+#include "header_nonce.h"
 #include "proof_generated.h"
 #include "../vendor/nlohmann/json.hpp"
 
@@ -219,6 +220,30 @@ bool PoiMiner::init(int window_tokens, std::string& error, int n_streams,
     return true;
 }
 
+int proof_version_for_job(int pool_flag, uint64_t height) {
+    // MEOW_FORCE_PROOF_VERSION=4|5: testing only (e.g. replaying v5 proofs
+    // against a ruleset-9 verifier before the fork). A pool rejects proofs of
+    // a version its job did not ask for.
+    if (const char* f = std::getenv("MEOW_FORCE_PROOF_VERSION")) {
+        if (std::strcmp(f, "4") == 0) return 4;
+        if (std::strcmp(f, "5") == 0) return 5;
+    }
+    if (pool_flag == 4 || pool_flag == 5) return pool_flag;
+    // No field 12: tensor-main ProofV5Height (TensorCash 1.2.6b). From there a
+    // Qwen/Qwen3-8B body is legal as version 5 only, and version 5 is legal
+    // for every model; below it version 5 is rejected.
+    static const uint64_t v5_height = [] {
+        const char* e = std::getenv("MINING_PROOF_V5_HEIGHT");
+        if (e && *e) {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(e, &end, 10);
+            if (end && *end == '\0') return static_cast<uint64_t>(v);
+        }
+        return uint64_t{38700};
+    }();
+    return (height != 0 && height >= v5_height) ? 5 : 4;
+}
+
 static std::mutex g_vdf_mtx;   // chiavdf global state is not thread-safe
 static thread_local double g_prof_wait = 0.0;
 static thread_local uint64_t g_prof_n = 0;
@@ -227,6 +252,18 @@ bool PoiMiner::set_job(const PoiJobParams& p, std::string& error) {
     impl_->last_ctx.clear();   // force fresh rows on every stream's next window
     if (!p.valid || p.header_prefix.size() != 152) {
         error = "invalid job (header_prefix must be 152 hex chars)";
+        return false;
+    }
+    if (p.proof_version != 4 && p.proof_version != 5) {
+        error = "invalid job (proof version " + std::to_string(p.proof_version) + ")";
+        return false;
+    }
+    // Proof v5: the caller solved n for exactly this header and target. Check
+    // it (two hashes) — a wrong n would make every window of the job worthless
+    // as a block while still looking fine as a share.
+    if (p.proof_version == 5 &&
+        !header_nonce_meets(p.header_prefix, p.block_target, p.header_nonce)) {
+        error = "proof v5 job without a valid header nonce for its header";
         return false;
     }
     // The VDF is bound to the PARENT hash, which lives at bytes 4..36 of the
@@ -308,7 +345,7 @@ bool PoiMiner::set_job(const PoiJobParams& p, std::string& error) {
         {"difficulty",        std::to_string(p.model_difficulty)},
         {"model_identifier",  p.model_identifier},
         {"compute_precision", "bf16"},
-        {"proof_version",     "4"},
+        {"proof_version",     std::to_string(p.proof_version)},
         {"request_id",        std::to_string(p.request_id)},
         // v3 refuses to sample without these: the sampler settings are part of
         // what the proof commits to, so they must be declared, not implied.
@@ -323,6 +360,11 @@ bool PoiMiner::set_job(const PoiJobParams& p, std::string& error) {
         // publish a CID; the model is identified by model_identifier.
         {"ipfs_cid",           ""},
     };
+    if (p.proof_version == 5) {
+        // Stamped into R[0:4] of every window root (pow_utils: v5_mode_).
+        params["header_nonce"] = std::to_string(p.header_nonce);
+        params["v5"] = "1";
+    }
     try {
         // BOTH calls are required. The global params are the template, but
         // sample_token_complete() activates PER-SEQUENCE params and throws
@@ -533,7 +575,14 @@ int PoiMiner::on_logits(int seq_id, const float* logits, int n_vocab,
             {
                 const auto* mr = flatbuffers::GetRoot<proof::MiningResponse>(data);
                 const auto* pb = mr ? mr->pow_blob() : nullptr;
-                if (pb && pb->hash() && pb->hash()->size() == 32 &&
+                if (pb && pb->version() >= 5 && pb->hash() && pb->hash()->size() == 32) {
+                    // Proof v5: the work value is the full digest D itself
+                    // (LE256(D)), so the claim is D in display order.
+                    uint8_t d[32];
+                    std::memcpy(d, pb->hash()->data(), 32);
+                    std::reverse(d, d + 32);
+                    share->achieved_hex = bytes_to_hex(d, 32);
+                } else if (pb && pb->hash() && pb->hash()->size() == 32 &&
                     pb->header_prefix() && pb->header_prefix()->size() == 76) {
                     uint8_t hdr[80], h1[32], h2[32];
                     std::memcpy(hdr, pb->header_prefix()->data(), 76);

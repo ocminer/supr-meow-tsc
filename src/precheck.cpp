@@ -461,14 +461,28 @@ bool decode(const uint8_t* data, size_t n, Window& out, std::string& why) noexce
         if (!pf) { why = "no pow_blob"; return false; }
         if (pf->hash()) out.hash_hex = hex(pf->hash()->data(), pf->hash()->size());
         out.is_solution = pf->is_solution();
-        if (pf->version() != 4) { why = "proof version " + std::to_string(pf->version()) + " is not 4"; return false; }
-        // The v4 carrier: {"v4":1,...} in extra_flags.
-        bool v4 = false;
+        // Version 4, or version 5 (TensorCash 1.2.6b): a v5 proof is the same
+        // Gumbel race window under another root, so every window rule below
+        // applies to it unchanged; only the carrier differs.
+        if (pf->version() != 4 && pf->version() != 5) {
+            why = "proof version " + std::to_string(pf->version()) + " is not 4 or 5"; return false;
+        }
+        // v4 carrier: {"v4":1,...}. v5 carrier: v3.stepbind == 1 and NO "v4".
+        bool carrier_ok = false;
         if (pf->extra_flags()) {
             const auto j = nlohmann::json::parse(pf->extra_flags()->str(), nullptr, false);
-            if (j.is_object() && j.contains("v4") && j["v4"].is_number_integer() && j["v4"].get<int64_t>() == 1) v4 = true;
+            const bool has_v4 = j.is_object() && j.contains("v4");
+            if (pf->version() == 4) {
+                carrier_ok = has_v4 && j["v4"].is_number_integer() && j["v4"].get<int64_t>() == 1;
+            } else {
+                carrier_ok = j.is_object() && !has_v4 && j.contains("v3") && j["v3"].is_object() &&
+                             j["v3"].contains("stepbind") && j["v3"]["stepbind"].is_number_integer() &&
+                             j["v3"]["stepbind"].get<int64_t>() == 1;
+            }
         }
-        if (!v4) { why = "no proof v4 carrier in extra_flags"; return false; }
+        if (!carrier_ok) {
+            why = std::string("no proof v") + std::to_string(pf->version()) + " carrier in extra_flags"; return false;
+        }
         const auto* ct = pf->chosen_tokens();
         const auto* cp = pf->chosen_probs();
         const auto* tl = pf->topk_logits();

@@ -165,13 +165,15 @@ wants a target change to apply to an in-flight job MUST send a new job.
   true,                                                  // clean_jobs
   "3f8a…64 hex…",                                        // 9  prompt_seed   (optional)
   "0a1b2c…hex…",                                         // 10 pool VDF      (optional)
-  315000                                                 // 11 pool VDF tick (optional)
+  315000,                                                // 11 pool VDF tick (optional)
+  {"v5":1,"ruleset":9}                                   // 12 proof flags   (optional)
 ]}
 ```
 
-Fields 1–7 are mandatory. Fields 9–11 are **optional extensions**; a pool that
+Fields 1–7 are mandatory. Fields 9–12 are **optional extensions**; a pool that
 omits them is fully conformant, and a miner MUST treat a short `params` array as
-"not offered" rather than an error.
+"not offered" rather than an error. A pool that sends a later field but not an
+earlier one fills the gap with `null`.
 
 `clean_jobs=true` means the parent block changed: the miner MUST abandon
 in-flight work, because a proof for a dead parent can never be accepted. When
@@ -180,7 +182,9 @@ in-flight work, because a proof for a dead parent can never be accepted. When
 
 `header_prefix` is exactly 152 hex characters. Its bytes are
 `version | prev_hash | merkle_root | ntime | nAdjBits`; the miner appends the
-4-byte nonce derived from its sampling transcript.
+4-byte header nonce. Up to proof version 4 that nonce is derived from the
+sampling transcript (`LE32(D[0:4])`); for proof version 5 the miner solves it
+before inference (field 12).
 
 **Field 9 — `prompt_seed` (optional, 64 hex chars).** Instead of the miner
 choosing its own prompt, the prompt for window *w* is derived deterministically
@@ -206,6 +210,28 @@ from every window. Rules that matter for interoperability:
   announcement embargo by the chain's relay rules and can be orphaned. Pools
   SHOULD issue, and self-proving miners SHOULD use, a tick at or above the
   network's prompt-relay threshold. `supr-meow-tsc` self-proves at 315000.
+
+**Field 12 — proof flags (optional, object).** The proof version the job must be
+mined with, copied from the node's work unit: `{"v4":1}` or `{"v5":1}`, plus
+`"ruleset"`, the validation ruleset of the candidate height. TensorCash 1.2.6b
+activates proof version 5 at height 38,700 on mainnet; from there a
+`Qwen/Qwen3-8B` body is valid **only** as version 5, and from 40,700 every model
+is version 5 only. A miner that receives no field 12 decides from the height.
+
+A version-5 job changes three things for the miner:
+
+- **Header nonce first.** Before the first token the miner finds a 32-bit `n`
+  with `LE256(SHA256d(header_prefix || LE32(n))) <= block target`, and every
+  window of the job uses an admission nonce `R` that starts with it:
+  `R[0:4] = LE32(n)`, `R[4:32]` random. The proof's `MiningResponse.nonce` is
+  `n`. At today's targets that is ~2^32 double hashes per header — under a second
+  on a GPU — and roughly one header in three has **no** valid `n`; the miner then
+  asks for new work with `mining.get_job` (§4.8).
+- **Root tags.** The window root uses the `TC_V5_ADMIT_ROOT` / `TC_V5_STEP_ROOT!`
+  tags (E5 instead of E4); sampling, credit and window rules are unchanged.
+- **Work value.** A digest's work value is the full final digest `D` itself
+  (`LE256(D)`), not `SHA256d(header_prefix || D[0:4])`; share and block targets
+  are compared against it, and field 5 of `mining.submit` is `D` in display order.
 
 ### 4.6 `mining.submit` (miner → pool)
 
@@ -238,6 +264,19 @@ the node. A block hit is also a share and MUST be credited as one.
 
 Informational, mirroring §4.1. A miner may ignore it.
 
+### 4.8 `mining.get_job` (miner → pool, optional)
+
+```json
+{"id":9,"method":"mining.get_job","params":[]}
+```
+
+Asks for a fresh job for this session: a new work unit, so a new header. A
+version-5 miner sends it when the current header has no valid header nonce
+(field 12). The pool answers `{"id":9,"result":true}` and follows with a
+`mining.notify` (`clean_jobs=false`; the previous job stays valid for in-flight
+work). Pools SHOULD rate-limit it per session; `supr-meow-tsc` sends it at most
+once per job.
+
 ## 5. Keepalive
 
 Either side MAY send `mining.ping`; the peer replies `mining.pong`. A pool
@@ -255,6 +294,8 @@ miner's job:
 - compute the Wesolowski **VDF** over the parent block hash,
 - for chains past **v3 activation**, solve the **Argon2id admission puzzle**
   before the window's first token,
+- for **proof version 5** jobs, solve the 32-bit header nonce before the job's
+  first window (field 12),
 - assemble the FlatBuffers `MiningResponse` including `pow_blob_hash`.
 
 A pool MUST NOT expect a miner to submit anything else, and MUST NOT ask a miner

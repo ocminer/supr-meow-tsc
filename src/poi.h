@@ -41,8 +41,18 @@ struct PoiJobParams {
     // discretion over `tick` — which nothing on-chain bounds today.
     std::string pool_vdf;             // hex; empty = prove locally (legacy)
     uint64_t    pool_vdf_tick = 0;    // 0 with a non-empty pool_vdf = normative 1000
+    // Proof version of this job: 4, or 5 from TensorCash 1.2.6b (ProofV5Height).
+    // A v5 job carries the header nonce n solved for header_prefix against
+    // block_target; every window's admission nonce starts with LE32(n).
+    int         proof_version = 4;
+    uint32_t    header_nonce  = 0;
     bool        valid = false;
 };
+
+// The proof version to mine a job with: the pool's field-12 flag when it sent
+// one, else 5 from the tensor-main ProofV5Height (38700; MINING_PROOF_V5_HEIGHT
+// overrides it for test chains), else 4.
+int proof_version_for_job(int pool_flag, uint64_t height);
 
 // A finished window that met a threshold and should be submitted.
 struct PoiShare {

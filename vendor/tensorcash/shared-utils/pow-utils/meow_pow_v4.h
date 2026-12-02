@@ -36,6 +36,18 @@ constexpr char TAG_STEP_V4[] = "TC_V4_STEP_ROOT!";
 constexpr std::size_t TAG_STEP_V4_LEN = 16;
 static_assert(sizeof(TAG_STEP_V4) == TAG_STEP_V4_LEN + 1, "TAG_STEP_V4 must be 16 bytes");
 
+// Proof v5 (TensorCash 1.2.6b, bcore verification/pow_v5.h): the v4 root with
+// two other 16-byte tags (A5 / E5); msg_w0, C, R, S4 and the Argon2id profile
+// are the v4 ones. Pinned by tests/v4_root_parity.cpp against
+// tests/vectors/v5_vectors.json.
+constexpr int V5_PROOF_VERSION = 5;
+constexpr char TAG_ADMIT_V5[] = "TC_V5_ADMIT_ROOT";
+constexpr std::size_t TAG_ADMIT_V5_LEN = 16;
+static_assert(sizeof(TAG_ADMIT_V5) == TAG_ADMIT_V5_LEN + 1, "TAG_ADMIT_V5 must be 16 bytes");
+constexpr char TAG_STEP_V5[] = "TC_V5_STEP_ROOT!";
+constexpr std::size_t TAG_STEP_V5_LEN = 16;
+static_assert(sizeof(TAG_STEP_V5) == TAG_STEP_V5_LEN + 1, "TAG_STEP_V5 must be 16 bytes");
+
 // S4 = SHA256(SAMPLER_DOMAIN_PREFIX || SAMPLER_MODE_SUFFIX). The v4 sampler is
 // FROZEN as the chain-bound Gumbel race (gumbel_sampler.h), contract v2, head
 // h0, arm ONE (draw 0 only, no switch); SAMPLER_MODE_SUFFIX is its 20-byte
@@ -81,12 +93,35 @@ V4Root derive_v4_root(
     const std::string& model_identifier,
     const std::array<uint8_t, ROOT_BYTES>& admission_nonce);
 
+// Proof v5: A5 = Argon2id(TAG_ADMIT_V5 || msg_w0 || C || u16le(len) || model_id
+// || R || S4), E5 = SHA256(TAG_STEP_V5 || C || R || A5 || S4). Returned in a
+// V4Root (E4 holds E5): E5 replaces E4 everywhere E4 is used.
+std::vector<uint8_t> admit_message_v5(
+    const std::vector<uint8_t>& msg_w0,
+    const std::array<uint8_t, ROOT_BYTES>& prompt_commitment_digest,
+    const std::string& model_identifier,
+    const std::array<uint8_t, ROOT_BYTES>& admission_nonce);
+std::array<uint8_t, ROOT_BYTES> step_root_v5(
+    const std::array<uint8_t, ROOT_BYTES>& prompt_commitment_digest,
+    const std::array<uint8_t, ROOT_BYTES>& admission_nonce,
+    const std::array<uint8_t, ROOT_BYTES>& admit_root);
+V4Root derive_v5_root(
+    const std::vector<uint8_t>& msg_w0,
+    const std::array<uint8_t, ROOT_BYTES>& prompt_commitment_digest,
+    const std::string& model_identifier,
+    const std::array<uint8_t, ROOT_BYTES>& admission_nonce);
+
 // The v4 extra_flags carrier the verifier reads (v4_dispatch: top-level
 // "v4":1; v3.stepbind:1; v3.admission_nonce=R). admission_nonce_hex must be 64
 // lowercase hex (bytes_to_hex guarantees it). A non-trivial existing
 // extra_flags object is preserved verbatim under top-level "_diff" (the same
 // escape hatch pow_v3::merge_extra_flags_v3 uses; the miner's diff is "{}").
 std::string merge_extra_flags_v4(const std::string& existing,
+                                 const std::string& admission_nonce_hex);
+
+// The v5 carrier: the strict v3 fields (v3.stepbind:1, v3.admission_nonce=R)
+// and NO top-level "v4" member (contract wire.v5_requires_v4_carrier_absent).
+std::string merge_extra_flags_v5(const std::string& existing,
                                  const std::string& admission_nonce_hex);
 
 }  // namespace pow_v4

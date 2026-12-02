@@ -78,11 +78,8 @@ V4Root derive_v4_root(
     return root;
 }
 
-std::string merge_extra_flags_v4(const std::string& existing,
-                                 const std::string& admission_nonce_hex) {
-    std::string carrier =
-        "{\"v4\":1,\"v3\":{\"stepbind\":1,\"admission_nonce\":\"" +
-        admission_nonce_hex + "\"}";
+namespace {
+std::string merge_carrier(std::string carrier, const std::string& existing) {
     const size_t a = existing.find_first_not_of(" \t\r\n");
     if (a != std::string::npos) {
         const size_t b = existing.find_last_not_of(" \t\r\n");
@@ -93,6 +90,61 @@ std::string merge_extra_flags_v4(const std::string& existing,
     }
     carrier += "}";
     return carrier;
+}
+}  // namespace
+
+std::string merge_extra_flags_v4(const std::string& existing,
+                                 const std::string& admission_nonce_hex) {
+    return merge_carrier(
+        "{\"v4\":1,\"v3\":{\"stepbind\":1,\"admission_nonce\":\"" +
+        admission_nonce_hex + "\"}", existing);
+}
+
+std::string merge_extra_flags_v5(const std::string& existing,
+                                 const std::string& admission_nonce_hex) {
+    return merge_carrier(
+        "{\"v3\":{\"stepbind\":1,\"admission_nonce\":\"" +
+        admission_nonce_hex + "\"}", existing);
+}
+
+// ---- proof v5 (bcore verification/pow_v5.cpp): the v4 bodies above with the
+// TC_V5_* tags; nothing else differs.
+std::vector<uint8_t> admit_message_v5(
+    const std::vector<uint8_t>& msg_w0,
+    const std::array<uint8_t, ROOT_BYTES>& prompt_commitment_digest,
+    const std::string& model_identifier,
+    const std::array<uint8_t, ROOT_BYTES>& admission_nonce) {
+    std::vector<uint8_t> msg = admit_message_v4(msg_w0, prompt_commitment_digest,
+                                                model_identifier, admission_nonce);
+    std::memcpy(msg.data(), TAG_ADMIT_V5, TAG_ADMIT_V5_LEN);   // same length, same offset
+    return msg;
+}
+
+std::array<uint8_t, ROOT_BYTES> step_root_v5(
+    const std::array<uint8_t, ROOT_BYTES>& prompt_commitment_digest,
+    const std::array<uint8_t, ROOT_BYTES>& admission_nonce,
+    const std::array<uint8_t, ROOT_BYTES>& admit_root) {
+    const std::array<uint8_t, ROOT_BYTES>& s4 = sampler_domain_id();
+    std::vector<uint8_t> msg;
+    msg.reserve(TAG_STEP_V5_LEN + 4 * ROOT_BYTES);
+    msg.insert(msg.end(), TAG_STEP_V5, TAG_STEP_V5 + TAG_STEP_V5_LEN);
+    msg.insert(msg.end(), prompt_commitment_digest.begin(), prompt_commitment_digest.end());
+    msg.insert(msg.end(), admission_nonce.begin(), admission_nonce.end());
+    msg.insert(msg.end(), admit_root.begin(), admit_root.end());
+    msg.insert(msg.end(), s4.begin(), s4.end());
+    return pow_v3::step_digest(msg);  // single SHA-256
+}
+
+V4Root derive_v5_root(
+    const std::vector<uint8_t>& msg_w0,
+    const std::array<uint8_t, ROOT_BYTES>& prompt_commitment_digest,
+    const std::string& model_identifier,
+    const std::array<uint8_t, ROOT_BYTES>& admission_nonce) {
+    V4Root root;
+    root.A = admit_root_v4(admit_message_v5(msg_w0, prompt_commitment_digest,
+                                            model_identifier, admission_nonce));
+    root.E4 = step_root_v5(prompt_commitment_digest, admission_nonce, root.A);
+    return root;
 }
 
 }  // namespace pow_v4
