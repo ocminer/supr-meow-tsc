@@ -246,6 +246,7 @@ int proof_version_for_job(int pool_flag, uint64_t height) {
 
 static std::mutex g_vdf_mtx;   // chiavdf global state is not thread-safe
 static thread_local double g_prof_wait = 0.0;
+static thread_local double g_prof_central = 0.0;
 static thread_local uint64_t g_prof_n = 0;
 
 bool PoiMiner::set_job(const PoiJobParams& p, std::string& error) {
@@ -731,6 +732,11 @@ struct SamplerPool::Impl {
     bool                      stop = false;
     bool                      step_ok = true;
     bool                      central_sorted = false;
+    // MEOW_PROFILE per-group tail timers: wake latency (notify -> worker
+    // running), group sort, and the per-stream tail loop, ms/step averages.
+    std::chrono::steady_clock::time_point t_notify{};
+    std::vector<double>       g_wake, g_sort, g_streams, g_slowest, g_spike;
+    std::vector<uint64_t>     g_n;
 
     // Inputs valid for the current generation (owned by the mining thread).
     const std::vector<const float*>*            in_logits = nullptr;
@@ -806,7 +812,9 @@ struct SamplerPool::Impl {
             const int   nvoc   = in_nvocab;
             const auto* ctx     = in_ctx;
             auto*       out     = out_tokens;
+            const auto  t_notified = t_notify;
             lk.unlock();
+            const auto tg0 = std::chrono::steady_clock::now();
 
             // Per-group sort: THIS group's slice of the logits (contiguous in
             // llama's buffer) is narrowed, shipped and sorted HERE, on this
@@ -900,8 +908,12 @@ struct SamplerPool::Impl {
                 cv_done.notify_one();
                 continue;
             }
+            const auto tg1 = std::chrono::steady_clock::now();
+            double slowest_stream = 0.0;   // MEOW_PROFILE: longest single on_logits this step
+            double spike_time = 0.0;       // MEOW_PROFILE: time in >2 ms streams this step
             for (int s = lo; s < hi && ok; ++s) {
                 const int local = s - lo;
+                const auto ts0 = std::chrono::steady_clock::now();
                 if (gsort)
                     pow_gpu_inject_presorted2(sort_idx + (size_t)s * K,
                                               sort_val + (size_t)s * K,
@@ -925,6 +937,26 @@ struct SamplerPool::Impl {
                     }
                     ok = false;
                 } else (*out)[s] = tok;
+                const double dt_stream = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+                slowest_stream = std::max(slowest_stream, dt_stream);
+                if (dt_stream > 0.002) spike_time += dt_stream;   // >2 ms: window-start work (admission root), not a normal token
+            }
+            const auto tg2 = std::chrono::steady_clock::now();
+            static const bool prof = std::getenv("MEOW_PROFILE") != nullptr;
+            if (prof) {
+                using dsec = std::chrono::duration<double>;
+                g_wake[g]    += dsec(tg0 - t_notified).count();
+                g_sort[g]    += dsec(tg1 - tg0).count();
+                g_streams[g] += dsec(tg2 - tg1).count();
+                g_slowest[g] += slowest_stream;
+                g_spike[g]   += spike_time;
+                if (++g_n[g] % 1024 == 0) {
+                    std::fprintf(stderr, "[prof-grp %2d] %d streams: wake=%.2f sort=%.2f tail=%.2f ms/step (%.3f ms/stream avg, slowest %.3f, spikes>2ms %.2f ms/step)\n",
+                                 g, hi - lo, 1000.0 * g_wake[g] / g_n[g], 1000.0 * g_sort[g] / g_n[g],
+                                 1000.0 * g_streams[g] / g_n[g],
+                                 hi > lo ? 1000.0 * g_streams[g] / g_n[g] / (hi - lo) : 0.0,
+                                 1000.0 * g_slowest[g] / g_n[g], 1000.0 * g_spike[g] / g_n[g]);
+                }
             }
 
             {
@@ -948,6 +980,8 @@ bool SamplerPool::init(int n_streams, int groups, int base_egress_port,
     impl_->groups    = std::max(1, std::min(groups, n_streams));
     const int G = impl_->groups;
     impl_->done.assign(G, 0);
+    impl_->g_wake.assign(G, 0.0); impl_->g_sort.assign(G, 0.0);
+    impl_->g_streams.assign(G, 0.0); impl_->g_slowest.assign(G, 0.0); impl_->g_spike.assign(G, 0.0); impl_->g_n.assign(G, 0);
     // Contiguous, balanced split of streams across groups.
     int lo = 0;
     for (int g = 0; g < G; ++g) {
@@ -1038,6 +1072,7 @@ bool SamplerPool::sample_step(const std::vector<const float*>& logits,
     }
 #endif
     impl_->central_sorted = false;
+    const auto tc0 = std::chrono::steady_clock::now();
 #ifdef POW_GPU_SORT_ENABLED
     static const bool central_histogram = [] {
         const char* flag = std::getenv("MEOW_CENTRAL_HIST");
@@ -1064,11 +1099,13 @@ bool SamplerPool::sample_step(const std::vector<const float*>& logits,
         impl_->out_tokens = &out_tokens;
         impl_->step_ok    = true;
         ++impl_->gen;
+        impl_->t_notify   = std::chrono::steady_clock::now();
     }
     impl_->cv_go.notify_all();
     const uint64_t g = impl_->gen;
     std::unique_lock<std::mutex> lk(impl_->mtx);
     const auto tw0 = std::chrono::steady_clock::now();
+    g_prof_central += std::chrono::duration<double>(tw0 - tc0).count();
     impl_->cv_done.wait(lk, [&]{
         for (int i = 0; i < impl_->groups; ++i) if (impl_->done[i] != g) return false;
         return true;
@@ -1077,8 +1114,10 @@ bool SamplerPool::sample_step(const std::vector<const float*>& logits,
     if (++g_prof_n % 512 == 0) {
         // Since the per-group restructure the wait covers each group's
         // narrow+H2D+sort AND its tail (they pipeline against each other).
-        std::fprintf(stderr, "[prof2] wait(sort+tail)=%.1f ms/step\n",
-                     1000.0 * g_prof_wait / g_prof_n);
+        // central = the whole-batch GPU histogram/stats chain (synchronous)
+        // issued by this thread before the groups are released.
+        std::fprintf(stderr, "[prof2] central=%.1f wait(sort+tail)=%.1f ms/step\n",
+                     1000.0 * g_prof_central / g_prof_n, 1000.0 * g_prof_wait / g_prof_n);
         std::fflush(stderr);
     }
     return impl_->step_ok;

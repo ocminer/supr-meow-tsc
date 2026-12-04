@@ -1,0 +1,77 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3345,8 +3345,8 @@
+     if (!ggml_are_same_shape(rms, mul) || !ggml_are_same_shape(rms, out) || !ggml_is_contiguous(out)) {
+         return nullptr;
+     }
+-    // each row is fully read (reduction) before it is written, so an identical buffer is safe
+-    return meow_same_or_disjoint(rms->src[0], out) && meow_disjoint(w, out) ? w : nullptr;
++    // Output aliasing of x is handled at the call site (scratch + copy); w is a weight and must stay clear.
++    return meow_disjoint(w, out) ? w : nullptr;
+ }
+ 
+ // rt(m), ADD(., other), rt  ->  returns other, or nullptr.
+@@ -3410,8 +3410,9 @@
+     if (!ggml_are_same_shape(g, up) || !ggml_is_contiguous(up) || !ggml_are_same_shape(mul, out)) {
+         return nullptr;
+     }
+-    // the allocator may have reused g's buffer (dead after node i in graph order) for up
+-    return meow_disjoint(up, g) && meow_same_or_disjoint(g, out) && meow_same_or_disjoint(up, out) ? up : nullptr;
++    // Buffer aliasing (the allocator reuses g's and out's regions because, unfused, their
++    // lifetimes do not overlap) is handled at the call site with pool scratch buffers.
++    return up;
+ }
+ 
+ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -4098,14 +4099,48 @@
+                     }
+ 
+                     if (const ggml_tensor * w = meow_norm_chain(cgraph, i)) {
+-                        ggml_cuda_meow_rms_norm_mul_bf16(*cuda_ctx, node, w, cgraph->nodes[i+5]);
++                        // MEOW: the fused kernel reads x while writing out. ggml-alloc only keeps
++                        // SIMULTANEOUSLY live tensors apart, and in the unfused graph x is dead
++                        // before out exists, so out may partially overlap x (measured: every
++                        // q_norm in Qwen3-8B at 480 streams). Compute into a pool scratch and
++                        // copy: 4+4+8 bytes/element instead of the unfused chain's ~44.
++                        ggml_tensor * out = cgraph->nodes[i+5];
++                        ggml_tensor out_t = *out;
++                        ggml_cuda_pool_alloc<char> out_tmp(cuda_ctx->pool());
++                        if (!meow_same_or_disjoint(node->src[0], out)) {
++                            out_tmp.alloc(ggml_nbytes(out));
++                            out_t.data = out_tmp.get();
++                        }
++                        ggml_cuda_meow_rms_norm_mul_bf16(*cuda_ctx, node, w, &out_t);
++                        if (out_t.data != out->data) {
++                            CUDA_CHECK(cudaMemcpyAsync(out->data, out_t.data, ggml_nbytes(out), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
++                        }
+                         i += 5;
+                         continue;
+                     }
+ 
+                     if (ggml_tensor * up = meow_swiglu_chain(cgraph, i)) {
+-                        GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, up));
+-                        ggml_cuda_meow_swiglu_bf16(*cuda_ctx, node->src[0], up, cgraph->nodes[i+10]);
++                        // MEOW: same aliasing issue as above, for both the up matmul (whose output
++                        // may land on g, dead after node i unfused) and the chain output.
++                        ggml_tensor * g   = node->src[0];
++                        ggml_tensor * out = cgraph->nodes[i+10];
++                        ggml_tensor up_t = *up;
++                        ggml_cuda_pool_alloc<char> up_tmp(cuda_ctx->pool());
++                        if (!meow_disjoint(up, g)) {
++                            up_tmp.alloc(ggml_nbytes(up));
++                            up_t.data = up_tmp.get();
++                        }
++                        GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, &up_t));
++                        ggml_tensor out_t = *out;
++                        ggml_cuda_pool_alloc<char> out_tmp(cuda_ctx->pool());
++                        if (!(meow_same_or_disjoint(g, out) && meow_same_or_disjoint(&up_t, out))) {
++                            out_tmp.alloc(ggml_nbytes(out));
++                            out_t.data = out_tmp.get();
++                        }
++                        ggml_cuda_meow_swiglu_bf16(*cuda_ctx, g, &up_t, &out_t);
++                        if (out_t.data != out->data) {
++                            CUDA_CHECK(cudaMemcpyAsync(out->data, out_t.data, ggml_nbytes(out), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
++                        }
+                         i += 10;
+                         continue;
+                     }

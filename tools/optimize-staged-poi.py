@@ -53,3 +53,134 @@ s = s.replace(end, '''    }
 
 '''+end,1)
 p.write_text(s, encoding="utf-8")
+
+# ---------------------------------------------------------------------------
+# MEOW sparse survivor state (2026-12-03). Profile on an RTX 5090 at 480 slots:
+# the per-token CPU tail was ~0.34 ms/stream and 40 % of all miner CPU time sat
+# in sample_token_complete itself plus 10 % in memset — three 600 KB dense
+# fills (keep_/logits_/probs_), a CDF build that proof v4+ never reads, and a
+# 151,936-entry survivor scan, all per token per stream. The dense arrays only
+# ever differ from their reset values at the <=50 survivor ids, so undoing the
+# previous call's survivors reproduces the fills exactly. Array contents, the
+# support set, its order and every value are unchanged.
+s = p.read_text(encoding="utf-8")
+h = Path(sys.argv[1]) / 'pow_utils.h'
+hs = h.read_text(encoding="utf-8")
+if 'prev_surv_ids_' not in hs:
+    old = '    std::vector<int32_t> surv_ids_;\n'
+    assert hs.count(old) == 1, 'PoI survivor members changed; review sparse patch'
+    hs = hs.replace(old, old + '    std::vector<int32_t> prev_surv_ids_;   // survivors of the previous call (sparse undo)\n'
+                              '    bool sparse_ready_ = false;             // keep_/logits_/probs_ hold the fast-path invariant\n', 1)
+    h.write_text(hs, encoding="utf-8")
+if 'prev_surv_ids_' not in s:
+    def rep(old, new):
+        global s
+        assert s.count(old) == 1, 'PoI sampler changed; review sparse patch: ' + old.strip().splitlines()[0]
+        s = s.replace(old, new, 1)
+    rep('''        surv_valid_ = false;
+        surv_ids_.clear();
+        surv_iv_.clear();
+''', '''        surv_valid_ = false;
+        prev_surv_ids_.swap(surv_ids_);   // the last call's survivors: the only dense entries to undo
+        surv_ids_.clear();
+        surv_iv_.clear();
+''')
+    rep('''            std::sort(surv_iv_.begin(), surv_iv_.end());
+            std::fill(keep_.begin(), keep_.begin() + n_vocab, 0u);
+            std::fill(logits_.begin(), logits_.begin() + n_vocab, ninf);
+            const bool scaled = (temperature != 1.0f);
+''', '''            std::sort(surv_iv_.begin(), surv_iv_.end());
+            // keep_/logits_/probs_ differ from (0, -inf, 0) only at the survivor
+            // ids. Undoing the LAST call's survivors restores exactly what the
+            // three dense fills produced, at O(top_k) instead of 3 x 600 KB.
+            if (!sparse_ready_) {
+                std::fill(keep_.begin(), keep_.begin() + n_vocab, 0u);
+                std::fill(logits_.begin(), logits_.begin() + n_vocab, ninf);
+                std::fill(probs_.begin(), probs_.begin() + n_vocab, 0.0f);
+                sparse_ready_ = true;
+            } else {
+                for (int id : prev_surv_ids_) { keep_[id] = 0u; logits_[id] = ninf; probs_[id] = 0.0f; }
+                // MEOW_SPARSE_CHECK=1: verify the invariant the sparse undo
+                // relies on, every token (debug only, O(n_vocab)).
+                static const bool sparse_check = [] {
+                    const char* e = std::getenv("MEOW_SPARSE_CHECK"); return e && e[0] == '1';
+                }();
+                if (sparse_check) {
+                    for (int i = 0; i < n_vocab; ++i)
+                        if (keep_[i] != 0u || logits_[i] != ninf || probs_[i] != 0.0f)
+                            throw std::runtime_error("sparse survivor state violated at id " + std::to_string(i));
+                }
+            }
+            const bool scaled = (temperature != 1.0f);
+''')
+    rep('''    if (gpu_probes_valid_) { /* device mode: logits_ is filled by the
+        survivor fast path; the dense copy would read stale memory */ }
+''', '''    if (!gpu_probes_valid_) sparse_ready_ = false;   // a dense logits_ write follows (host path, window step 0)
+    if (gpu_probes_valid_) { /* device mode: logits_ is filled by the
+        survivor fast path; the dense copy would read stale memory */ }
+''')
+    rep('''            // Degenerate (ties filled the whole prefix): reference path.
+            survivors = 0;
+''', '''            // Degenerate (ties filled the whole prefix): reference path.
+            survivors = 0;
+            sparse_ready_ = false;   // dense state is about to be rewritten
+''')
+    rep('''    } else {
+        std::fill(keep_.begin(), keep_.begin() + n_vocab, 1u);
+        survivors = n_vocab;
+    }
+''', '''    } else {
+        std::fill(keep_.begin(), keep_.begin() + n_vocab, 1u);
+        survivors = n_vocab;
+        sparse_ready_ = false;
+    }
+''')
+    rep('''    if (do_top_p && survivors > 0) {
+        cand_.clear(); cand_exp_.clear();
+''', '''    if (do_top_p && survivors > 0) {
+        sparse_ready_ = false;   // the top-p path edits keep_/logits_/probs_ densely
+        cand_.clear(); cand_exp_.clear();
+''')
+    rep('''        for (int id : surv_ids_) max_masked = std::max(max_masked, logits_[id]);
+        std::fill(probs_.begin(), probs_.begin() + n_vocab, 0.0f);
+        double Z = 0.0;
+''', '''        for (int id : surv_ids_) max_masked = std::max(max_masked, logits_[id]);
+        // probs_ is already zero except at this call's survivors (sparse undo above).
+        double Z = 0.0;
+''')
+    rep('''    float cumulative = 0.0f;
+    if (surv_valid_) {
+        // probs_ is zero except at survivors, and `x + 0.0f == x` exactly, so
+''', '''    float cumulative = 0.0f;
+    if (surv_valid_ && proof_version_ >= pow_v4::V4_PROOF_VERSION) {
+        // v4+: the Gumbel race below never reads cdf_ and token_prob comes
+        // from probs_, so the CDF is dead work here.
+    } else if (surv_valid_) {
+        // probs_ is zero except at survivors, and `x + 0.0f == x` exactly, so
+''')
+    rep('''        sup_ids.reserve(n_vocab);
+        sup_logits.reserve(n_vocab);
+        for (int i = 0; i < n_vocab; ++i) {
+            if (logits_[i] != ninf) {
+                sup_ids.push_back(i);
+                sup_logits.push_back(logits_[i]);
+            }
+        }
+''', '''        if (surv_valid_) {
+            // Same support, same ascending-id order: the fast path leaves
+            // logits_ at -inf everywhere except surv_ids_ (sorted ascending).
+            sup_ids.reserve(surv_ids_.size());
+            sup_logits.reserve(surv_ids_.size());
+            for (int id : surv_ids_) { sup_ids.push_back(id); sup_logits.push_back(logits_[id]); }
+        } else {
+            sup_ids.reserve(n_vocab);
+            sup_logits.reserve(n_vocab);
+            for (int i = 0; i < n_vocab; ++i) {
+                if (logits_[i] != ninf) {
+                    sup_ids.push_back(i);
+                    sup_logits.push_back(logits_[i]);
+                }
+            }
+        }
+''')
+    p.write_text(s, encoding="utf-8")
