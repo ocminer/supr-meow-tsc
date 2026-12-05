@@ -29,6 +29,16 @@ from mainnet height 38,700).
   the attention output is bit-identical (see Tested). `MEOW_FATTN_FINE_KVMAX=0`
   turns the limit off.
 
+- **The shared part of the prompts is computed once.** The windows of a batch
+  have different prompts, but they start with the same tokens: of 37 to 42
+  prompt tokens, the first 35 to 38 were identical in all sequences of every
+  batch measured. The miner decoded them once per window, which was about a
+  seventh of a batch's GPU time. It now decodes the common prefix once, copies
+  its key/value rows to the other sequences and decodes only the tokens that
+  differ. This applies to every card that holds the whole model; a model
+  shared across two cards keeps the previous path. `MEOW_PREFIX_PREFILL=0`
+  turns it off.
+
 ## Speed
 
 Windows per second, end to end (`[prof-e2e]`), live pool, default settings,
@@ -36,19 +46,21 @@ one card.
 
 | Card | v0.7.6 | v0.7.7 |
 |---|---|---|
-| RTX PRO 6000 Blackwell 96 GB | 24.7 | 32.4 |
-| H100 80 GB | 22.4 | 26.4 |
-| RTX 5090 32 GB | 23.3 | 26.7 |
+| RTX PRO 6000 Blackwell 96 GB | 24.7 | 35.5 |
+| H100 80 GB | 22.4 | 28.8 |
+| RTX 5090 32 GB | 23.3 | 30.2 |
 
-On the RTX PRO 6000 the three changes contribute in this order: lock-free
+On the RTX PRO 6000 the four changes contribute in this order: lock-free
 SHA-256 24.7 -> 29.5, 512 slots and 24 groups -> 30.9, attention row limit
--> 32.4. The time the GPU waits for the sampler per decode step fell from
+-> 32.4, shared prompt prefix -> 35.5. The time the GPU waits for the sampler per decode step fell from
 13.4 ms to 0.8 ms there and from 8.7 ms to 1.1 ms on the H100. Eight RTX PRO
-6000 in one host hold the single-card rate (258 windows/s together).
+6000 in one host held the single-card rate when measured before the prompt
+change (8 x 32.3 windows/s).
 
-The RTX 5090 figures are from a host with a 32-core CPU (two runs of four
-minutes per version, alternating); the gain on a consumer card comes from the
-SHA-256 change and the attention row limit, the slot count stays at 480.
+The RTX 5090 figures are from a host with a 32-core CPU (runs of four to five
+minutes, alternating between versions); a consumer card gains from the SHA-256
+change, the attention row limit and the shared prompt prefix (26.7 -> 30.2
+for the last one), the slot count stays at 480.
 
 Other cards were not measured. A100, H200, B200 and other cards of 64 GB and
 more take the same profile but were not run for this release.
@@ -60,9 +72,12 @@ more take the same profile but were not run for this release.
   bitwise: 84,000 calls, 176 billion values, no difference.
 - CPU test suite (proof v4 and v5 parity, Gumbel vectors, VDF binding, network
   contract, pre-check vectors): all pass.
-- Live pool, proof v5: 8x RTX PRO 6000 for ten minutes, 402 shares accepted,
-  0 rejected; H100, 33 accepted, 0 rejected in four minutes;
-  RTX 5090 for eight minutes, 49 accepted, 0 rejected.
+- Live pool, proof v5, with the shared prompt prefix: two RTX PRO 6000 and one
+  H100 for 17 minutes, 255 shares accepted, 0 rejected; RTX 5090 for ten
+  minutes, 50 accepted, 0 rejected.
+- Live pool, proof v5, before the prompt change: 8x RTX PRO 6000 for ten
+  minutes, 402 accepted, 0 rejected; RTX 5090 for eight minutes, 49 accepted,
+  0 rejected.
 
 ## Upgrading
 

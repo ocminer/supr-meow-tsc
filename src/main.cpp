@@ -999,7 +999,17 @@ int main(int argc, char** argv) {
         if (o.q8) {
             ec.kv_cache_type = o.kv_cache;
             ec.ubatch = o.slots;
-            ec.prefix_prefill = false;
+            // The windows of a batch share most of their prompt (measured: 35-38
+            // of 37-42 tokens are identical in all sequences). Decode that prefix
+            // once and copy its KV rows to the other sequences; only the tokens
+            // that differ are decoded per sequence. Not for a model split over
+            // two cards: with CUDA graphs that combination produced rejected
+            // shares (v0.6.0), single cards did not. MEOW_PREFIX_PREFILL=0 turns
+            // it off.
+            {
+                const char* pp = std::getenv("MEOW_PREFIX_PREFILL");
+                ec.prefix_prefill = !o.split_model && !(pp && pp[0] == '0');
+            }
             ec.gpu_embeddings = true;
             ec.refresh_split_context = o.split_model;
             ec.split_group_size = o.split_model ? 2 : 0;

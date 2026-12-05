@@ -15,8 +15,8 @@ requirements.
 > Just update the custom miner to 0.7.7.
 
 Version **0.7.7** is a performance release with a profile for large-memory and
-datacenter GPUs: 32.4 windows/s on an RTX PRO 6000 96 GB (24.7 with 0.7.6),
-26.4 on an H100 (22.4) and 26.7 on an RTX 5090 (23.3). Cards with 64 GB or more
+datacenter GPUs: 35.5 windows/s on an RTX PRO 6000 96 GB (24.7 with 0.7.6),
+28.8 on an H100 (22.4) and 30.2 on an RTX 5090 (23.3). Cards with 64 GB or more
 are detected and get the profile automatically. It mines **TensorCash v1.2.6b
 proof v5** (mainnet height 38,700 and later); **0.7.4 and older cannot mine TSC
 any more**. See the [v0.7.7 release notes](RELEASE-v0.7.7.md). Use the standard
