@@ -42,15 +42,16 @@ from mainnet height 38,700).
 ## Speed
 
 Windows per second, end to end (`[prof-e2e]`), live pool, default settings,
-one card.
+one card. The v0.7.7 column is the released Linux package, five minutes per
+card; the H100 was measured in a host whose seven other H100 were mining.
 
 | Card | v0.7.6 | v0.7.7 |
 |---|---|---|
-| RTX PRO 6000 Blackwell 96 GB | 24.7 | 35.5 |
-| H100 80 GB | 22.4 | 28.8 |
-| RTX 5090 32 GB | 23.3 | 30.2 |
+| RTX PRO 6000 Blackwell 96 GB | 24.7 | 35.4 |
+| H100 80 GB | 22.4 | 28.2 |
+| RTX 5090 32 GB | 23.3 | 29.1 |
 
-On the RTX PRO 6000 the four changes contribute in this order: lock-free
+Development builds on the RTX PRO 6000 show how the four changes add up: lock-free
 SHA-256 24.7 -> 29.5, 512 slots and 24 groups -> 30.9, attention row limit
 -> 32.4, shared prompt prefix -> 35.5. The time the GPU waits for the sampler per decode step fell from
 13.4 ms to 0.8 ms there and from 8.7 ms to 1.1 ms on the H100. Eight RTX PRO
@@ -72,6 +73,8 @@ more take the same profile but were not run for this release.
   bitwise: 84,000 calls, 176 billion values, no difference.
 - CPU test suite (proof v4 and v5 parity, Gumbel vectors, VDF binding, network
   contract, pre-check vectors): all pass.
+- Released Linux package, live pool, five minutes per card: RTX PRO 6000 29
+  shares accepted, H100 22, RTX 5090 35; 0 rejected.
 - Live pool, proof v5, with the shared prompt prefix: two RTX PRO 6000 and one
   H100 for 17 minutes, 255 shares accepted, 0 rejected; RTX 5090 for ten
   minutes, 50 accepted, 0 rejected.

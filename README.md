@@ -15,8 +15,8 @@ requirements.
 > Just update the custom miner to 0.7.7.
 
 Version **0.7.7** is a performance release with a profile for large-memory and
-datacenter GPUs: 35.5 windows/s on an RTX PRO 6000 96 GB (24.7 with 0.7.6),
-28.8 on an H100 (22.4) and 30.2 on an RTX 5090 (23.3). Cards with 64 GB or more
+datacenter GPUs: 35.4 windows/s on an RTX PRO 6000 96 GB (24.7 with 0.7.6),
+28.2 on an H100 (22.4) and 29.1 on an RTX 5090 (23.3). Cards with 64 GB or more
 are detected and get the profile automatically. It mines **TensorCash v1.2.6b
 proof v5** (mainnet height 38,700 and later); **0.7.4 and older cannot mine TSC
 any more**. See the [v0.7.7 release notes](RELEASE-v0.7.7.md). Use the standard
@@ -25,13 +25,14 @@ Q8/F16 profile so the pool receives `supr-meow-tsc/0.7.7`.
 ## Hashrates
 
 PoI/s per card (proof-of-inference windows per second, the figure the miner
-and the pool show), measured on the live pool with default settings:
+and the pool show), measured on the live pool with default settings; the
+v0.7.7 column is the released Linux package:
 
 | GPU | v0.7.6 | v0.7.7 |
 |---|---|---|
-| RTX PRO 6000 Blackwell 96 GB | 24.7 | **35.5** |
-| H100 80 GB | 22.4 | **28.8** |
-| RTX 5090 32 GB | 23.3 | **30.2** |
+| RTX PRO 6000 Blackwell 96 GB | 24.7 | **35.4** |
+| H100 80 GB | 22.4 | **28.2** |
+| RTX 5090 32 GB | 23.3 | **29.1** |
 
 Each card in a multi-card rig mines at about its single-card rate if the host
 has enough CPU cores and memory (measured with eight RTX PRO 6000 in one
