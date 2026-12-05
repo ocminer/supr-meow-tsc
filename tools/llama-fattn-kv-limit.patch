@@ -1,0 +1,72 @@
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -778,6 +778,48 @@
+     dst[tid] = VKQ_numerator / VKQ_denominator;
+ }
+ 
++inline int meow_fattn_fine_override = -1; // diagnostics: 0/1 force the fine KV limit off/on
++// MEOW: per-sequence KV row limit in units of the kernel's own KV batch.
++// The upstream scan above works in units of FATTN_KQ_STRIDE (256 rows) and
++// only when the KV size is a multiple of it; with short, padded mining
++// sequences (320 rows) it never ran, so every step read all 320 rows of K
++// and V for all sequences although the window has filled only part of them.
++// Rows above the limit are masked with -inf for every query column: they add
++// exp(-inf) = 0 to the row sums and to the V accumulators and cannot raise the
++// running maximum, so skipping whole batches of them leaves the result
++// bit-identical.
++template <int ncols1>
++__launch_bounds__(WARP_SIZE, 1)
++static __global__ void meow_mask_to_KV_max_fine(
++        const half * __restrict__ mask, int * __restrict__ KV_max,
++        const int ne11, const int unit, const int ne01, const int s31, const int s33) {
++    const int ne31     = gridDim.x;
++    const int tid      = threadIdx.x;
++    const int sequence = blockIdx.y;
++    const int jt       = blockIdx.x;
++
++    mask += int64_t(sequence)*s33 + int64_t(jt)*ncols1*s31;
++
++    int top = ((ne11 + unit - 1)/unit - 1)*unit;
++    for (; top >= 0; top -= unit) {
++        int all_inf = 1;
++        for (int j = 0; j < ncols1 && jt*ncols1 + j < ne01; ++j) {
++            for (int i = top + tid; i < top + unit && i < ne11; i += WARP_SIZE) {
++                all_inf = all_inf && int(isinf(__half2float(mask[j*s31 + i])));
++            }
++        }
++        all_inf = warp_reduce_all(all_inf);
++        if (!all_inf) {
++            break;
++        }
++    }
++    top += unit;
++
++    if (tid == 0) {
++        KV_max[sequence*ne31 + jt] = top;
++    }
++}
++
+ template <int DV, int ncols1, int ncols2>
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+@@ -897,6 +939,20 @@
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths.
++    static const bool meow_fine_kv_max = [] {
++        const char * e = getenv("MEOW_FATTN_FINE_KVMAX");
++        return !(e && e[0] == '0');
++    }();
++    if ((meow_fattn_fine_override < 0 ? meow_fine_kv_max : meow_fattn_fine_override == 1) && mask && stream_k && Q->ne[3] > 1 && nbatch_fa % WARP_SIZE == 0 && mask->ne[2] == 1 &&
++            (mask->ne[3] == Q->ne[3] || mask->ne[3] == 1)) {
++        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
++        const dim3 block_dim_KV_max(WARP_SIZE, 1, 1);
++        KV_max.alloc(blocks_num_KV_max.x*blocks_num_KV_max.y);
++        meow_mask_to_KV_max_fine<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
++            ((const half *) mask->data, KV_max.ptr, K->ne[1], nbatch_fa, Q->ne[1],
++             mask->nb[1] / sizeof(half), mask->ne[3] == 1 ? 0 : mask->nb[3] / sizeof(half));
++        CUDA_CHECK(cudaGetLastError());
++    } else
+     if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+         const int s31 = mask->nb[1] / sizeof(half2);
+         const int s33 = mask->nb[3] / sizeof(half2);
