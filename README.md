@@ -22,6 +22,23 @@ proof v5** (mainnet height 38,700 and later); **0.7.4 and older cannot mine TSC
 any more**. See the [v0.7.7 release notes](RELEASE-v0.7.7.md). Use the standard
 Q8/F16 profile so the pool receives `supr-meow-tsc/0.7.7`.
 
+## Hashrates
+
+PoI/s per card (proof-of-inference windows per second, the figure the miner
+and the pool show), measured on the live pool with default settings:
+
+| GPU | v0.7.6 | v0.7.7 |
+|---|---|---|
+| RTX PRO 6000 Blackwell 96 GB | 24.7 | **35.5** |
+| H100 80 GB | 22.4 | **28.8** |
+| RTX 5090 32 GB | 23.3 | **30.2** |
+
+Each card in a multi-card rig mines at about its single-card rate if the host
+has enough CPU cores and memory (measured with eight RTX PRO 6000 in one
+host). The rate depends on the host CPU as well as on the card; the RTX 5090
+was measured on a 32-core host. Cards that are not listed were not measured
+with this version. Details and method: [v0.7.7 release notes](RELEASE-v0.7.7.md).
+
 ## Quick start
 
 From an extracted Linux package:
