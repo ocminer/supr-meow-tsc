@@ -4,7 +4,7 @@ A GPU miner for TensorCash (TSC), with Linux, native Windows, HiveOS, MMPOS, Sim
 Docker packages. Supports independent GPUs and shared-model mining across
 matching GPU pairs.
 
-See [v0.7.6 release notes](RELEASE-v0.7.6.md) for downloads and
+See [v0.7.7 release notes](RELEASE-v0.7.7.md) for downloads and
 upgrade instructions, and [hardware compatibility](docs/COMPATIBILITY.md) for
 requirements.
 
@@ -12,14 +12,15 @@ requirements.
 > Linux packages needed glibc 2.34 and stopped with `version 'GLIBC_2.34' not found`
 > on Ubuntu 20.04-based rigs. From 0.7.4 the package runs on **Ubuntu 20.04 up to the
 > latest release**; the model downloads and verifies itself on first start.
-> Just update the custom miner to 0.7.6.
+> Just update the custom miner to 0.7.7.
 
-Version **0.7.6** is a performance release: about 30 % more windows per second
-than 0.7.5 on an RTX 5090 (21 -> 27 windows/s at the default 480 slots), with
-proofs, sampled tokens and logits unchanged. It mines **TensorCash v1.2.6b
+Version **0.7.7** is a performance release with a profile for large-memory and
+datacenter GPUs: 32.4 windows/s on an RTX PRO 6000 96 GB (24.7 with 0.7.6),
+26.4 on an H100 (22.4) and 26.7 on an RTX 5090 (23.3). Cards with 64 GB or more
+are detected and get the profile automatically. It mines **TensorCash v1.2.6b
 proof v5** (mainnet height 38,700 and later); **0.7.4 and older cannot mine TSC
-any more**. See the [v0.7.6 release notes](RELEASE-v0.7.6.md). Use the standard
-Q8/F16 profile so the pool receives `supr-meow-tsc/0.7.6`.
+any more**. See the [v0.7.7 release notes](RELEASE-v0.7.7.md). Use the standard
+Q8/F16 profile so the pool receives `supr-meow-tsc/0.7.7`.
 
 ## Quick start
 
@@ -49,7 +50,7 @@ See [operation notes](docs/OPERATIONS.md) for sharing a rig with other workloads
 
 ## Native Windows
 
-Download and extract `supr-meow-tsc-0.7.6-windows-x86_64.zip`, edit `start.cmd`
+Download and extract `supr-meow-tsc-0.7.7-windows-x86_64.zip`, edit `start.cmd`
 with your wallet, and run it. This is a native executable built in GitHub CI;
 WSL and Docker are not required. See [Windows instructions](windows/README.txt).
 The first launch downloads the same verified Q8 model used by Linux.
@@ -76,8 +77,8 @@ cmake --build build --target supr-meow-tsc -j
 Build the container or the portable mining-OS package:
 
 ```sh
-docker build -f docker/Dockerfile -t supr-meow-tsc:0.7.6 .
-bash tools/build-hiveos-package.sh 0.7.6
+docker build -f docker/Dockerfile -t supr-meow-tsc:0.7.7 .
+bash tools/build-hiveos-package.sh 0.7.7
 ```
 
 The portable package is built against Ubuntu 20.04 (glibc 2.31) so it runs on
@@ -85,7 +86,7 @@ every current mining distribution. Do not substitute a binary built against a
 newer glibc.
 
 The [TSC Stratum specification](docs/STRATUM-TSC.md) documents pool integration.
-The older vLLM backend remains in `vllm-miner/` for compatibility; the v0.7.6
+The older vLLM backend remains in `vllm-miner/` for compatibility; the v0.7.7
 packages and image above are the current release path.
 
 The [Windows CI workflow](.github/workflows/windows.yml) builds with MSVC and CUDA,

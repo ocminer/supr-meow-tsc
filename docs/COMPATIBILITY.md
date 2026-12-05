@@ -10,6 +10,10 @@ Windows 10/11 x64 uses the native Windows package.
 
 - Single-card mining: at least 12 GB of GPU memory; additional memory can
   improve performance. RTX 5090 32 GB was tested for this release.
+- Large-memory and datacenter cards (64 GB and more) are detected and mine
+  512 slots; RTX PRO 6000 Blackwell 96 GB and H100 80 GB were tested for
+  v0.7.7, eight RTX PRO 6000 in one host included. Allow about 4 GB of host
+  memory per card.
 - Shared-model mining: matching pairs with at least 8 GB on each card.
   A pair of RTX 3070 8 GB cards was tested for this release.
 - Multiple independent cards: each card must hold its own model.
