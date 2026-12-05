@@ -852,11 +852,30 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // Large-memory cards (64 GiB and up: RTX PRO 6000, A100/H100 80 GB,
+            // H200, B200, unlocked CMP 170HX) take the build's sequence limit.
+            // Selected by memory class, not by product name, so a card of the
+            // class that was never measured gets the same profile. Measured on
+            // 8x RTX PRO 6000 96 GB, all cards at once, live pool: 384 slots
+            // 28.5, 448 29.6, 480 29.5, 512 30.7-30.9 windows/s per card; 512
+            // slots use 38 GiB. Above 512 the curve is flat (a 1024-sequence
+            // build: 512 30.0, 640 30.8, 768 31.0, 1024 31.6) because the step
+            // time grows with the batch: the card is compute-bound there. Two
+            // miners on one card gave 2 x 14.5.
+            const bool large_memory = !o.split_model && memory_gib >= 64;
             const int default_slots = o.kv_cache == "f16"
-                ? (o.split_model ? 128 : memory_gib >= 32 ? 480 : memory_gib >= 24 ? 288 : memory_gib >= 16 ? 128 : 48)
+                ? (o.split_model ? 128 : large_memory ? 512 : memory_gib >= 32 ? 480 : memory_gib >= 24 ? 288 : memory_gib >= 16 ? 128 : 48)
                 : (o.split_model ? 128 : memory_gib >= 24 ? 512 : memory_gib >= 16 ? 256 : 96);
             if (!o.slots_set) o.slots = default_slots;
-            if (!o.groups_set) o.groups = o.split_model ? 4 : 12;
+            // One sampler thread per group. Hosts with many cores per card
+            // (datacenter nodes) halve the streams per thread; small hosts
+            // keep 12 so the threads of several cards do not outnumber cores.
+            const unsigned cores = std::thread::hardware_concurrency();
+            const bool many_cores = cores >= 32u * static_cast<unsigned>(cards.size());
+            if (!o.groups_set) o.groups = o.split_model ? 4 : (large_memory && many_cores ? 24 : 12);
+            if (large_memory)
+                std::printf("Platform: large-memory GPU (%zu GiB, %s) -> datacenter profile\n", memory_gib,
+                            meow::DeviceManager::sm_arch_name(min_card->sm_major, min_card->sm_minor).c_str());
             if (!o.ctx_set) o.ctx_per_slot = 320;
             if (o.slots < 1 || o.slots > 512 || o.ctx_per_slot < 320) {
                 std::fprintf(stderr,"error: --q8 requires 1..512 slots and at least 320 context tokens\n"); return 2;

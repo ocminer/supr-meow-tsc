@@ -2,6 +2,98 @@
 """Apply opt-in miner performance changes to staged PoI sources, not vendor."""
 import sys
 from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# MEOW lock-free SHA-256 (2026-12-05). Profile on an 8x RTX PRO 6000 host
+# (2x 64-core EPYC, OpenSSL 3.0): 62 % of all miner CPU time sat in
+# pthread_rwlock_rdlock/unlock under CRYPTO_THREAD_read_lock, reached from
+# gumbel::sha256_bytes. OpenSSL 3's EVP_sha256()/EVP_DigestInit_ex() look the
+# algorithm up in the provider store for EVERY hash and take a process-wide
+# read lock to do it; the sampler hashes several times per token per stream
+# from every sampler thread, so the lock's cache line bounces between all
+# cores and the per-stream cost rises with the core count instead of falling.
+# The low-level SHA256_Init/Update/Final entry points compute the same digest
+# (same assembly, SHA-NI included) without touching the provider store. The
+# one-shot SHA256() is NOT a substitute: in OpenSSL 3 it routes through EVP.
+SHA_HELPER = '''
+// MEOW lock-free SHA-256: see tools/optimize-staged-poi.py
+#include <openssl/sha.h>
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+#ifdef _MSC_VER
+#pragma warning(disable : 4996)
+#endif
+static inline void meow_sha256_raw(const unsigned char* data, std::size_t len, unsigned char* out32) {
+    SHA256_CTX c;
+    SHA256_Init(&c);
+    SHA256_Update(&c, data, len);
+    SHA256_Final(out32, &c);
+}
+'''
+SHA_MARK = '// MEOW lock-free SHA-256'
+
+def sha_patch(name, anchor, pairs):
+    q = Path(sys.argv[1]) / name
+    t = q.read_text(encoding="utf-8")
+    if SHA_MARK in t:
+        return
+    assert t.count(anchor) == 1, name + ': include anchor changed; review the SHA-256 patch'
+    t = t.replace(anchor, anchor + SHA_HELPER, 1)
+    for old, new in pairs:
+        assert t.count(old) == 1, name + ': SHA-256 call site changed; review the patch'
+        t = t.replace(old, new, 1)
+    q.write_text(t, encoding="utf-8")
+
+sha_patch('gumbel_sampler.cpp', '#include <openssl/evp.h>\n', [(
+'''    unsigned int outlen = 32;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx) throw std::runtime_error("EVP_MD_CTX_new failed");
+    const bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+                    EVP_DigestUpdate(ctx, data, len) == 1 &&
+                    EVP_DigestFinal_ex(ctx, out.data(), &outlen) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok) throw std::runtime_error("SHA-256 failed");
+    return out;''',
+'''    meow_sha256_raw(data, len, out.data());
+    return out;''')])
+
+sha_patch('pow_v3.cpp', '#include <openssl/sha.h>\n', [(
+'    SHA256(message.data(), message.size(), digest.data());\n    return digest;',
+'    meow_sha256_raw(message.data(), message.size(), digest.data());\n    return digest;')])
+
+sha_patch('pow_utils.cpp', '#include <openssl/evp.h>\n', [(
+'''        unsigned int len = 32;
+        
+        EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+        if (ctx) {
+            if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+                EVP_DigestUpdate(ctx, msg.data(), msg.size()) == 1 &&
+                EVP_DigestFinal_ex(ctx, result.data(), &len) == 1) {
+                results.push_back(result);
+            }
+            EVP_MD_CTX_free(ctx);
+        }''',
+'''        meow_sha256_raw(msg.data(), msg.size(), result.data());
+        results.push_back(result);'''), (
+'''    unsigned int len = 32;
+    
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx) {
+        if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+            EVP_DigestUpdate(ctx, msg.data(), msg.size()) == 1 &&
+            EVP_DigestFinal_ex(ctx, result.data(), &len) == 1) {
+            // Success
+        }
+        EVP_MD_CTX_free(ctx);
+    }
+    
+    return result;''',
+'''    meow_sha256_raw(msg.data(), msg.size(), result.data());
+    return result;''')])
+
+# The blocks below return early when their own marker is already present, so
+# the SHA-256 patch above has to run first.
 p = Path(sys.argv[1]) / 'pow_utils.cpp'
 s = p.read_text(encoding="utf-8")
 marker = '// MEOW compact distribution experiment'
